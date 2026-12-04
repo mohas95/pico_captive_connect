@@ -1,122 +1,100 @@
-#include "lwip/tcp.h"
-#include <string.h>
+// Setup-mode (access point) web portal.
+#include "http_portal.h"
+#include "http_server.h"
+#include "net_internal.h"
+
 #include <stdio.h>
-#include "creds_store.h"
+#include <string.h>
 
-static const char *PAGE =
-"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-"<!doctype html><html><body style='font-family:sans-serif'>"
-"<h2>Pico Wi-Fi Setup</h2>"
-"<form method='POST' action='/save'>"
-"SSID:<br><input name='s' maxlength='32'><br>"
-"Password:<br><input name='p' type='password' maxlength='64'><br><br>"
-"Device Hostname:<br><input name='n' maxlength='31'><br><br>"
-"<button type='submit'>Save & Connect</button>"
-"</form></body></html>";
+static const char STYLE[] =
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<style>body{font-family:sans-serif;max-width:420px;margin:2em auto;padding:0 1em}"
+    "input{width:100%;padding:.5em;margin:.2em 0 1em;box-sizing:border-box}"
+    "button{padding:.6em 1.2em}</style>";
 
+static void build_setup_page(HttpResponse &resp) {
+    const DeviceCreds &cur = net_current_creds();
+    char ssid[33 * 6], host[32 * 6];
+    html_escape(cur.valid ? cur.ssid : "", ssid, sizeof(ssid));
+    html_escape(cur.valid ? cur.hostname : "", host, sizeof(host));
 
-static const char *PAGE_HTML =
-"<!doctype html><html><body style='font-family:sans-serif'>"
-"<h2>Pico Wi-Fi Setup</h2>"
-"<form method='POST' action='/save'>"
-"SSID:<br><input name='s' maxlength='32'><br>"
-"Password:<br><input name='p' type='password' maxlength='64'><br><br>"
-"Device Hostname:<br><input name='n' maxlength='31'><br><br>"
-"<button type='submit'>Save & Connect</button>"
-"</form></body></html>";
-
-static void send_page(struct tcp_pcb *tpcb) {
-    char hdr[128];
-    snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/html\r\n"
-        "Content-Length: %u\r\n"
-        "Connection: close\r\n\r\n",
-        (unsigned)strlen(PAGE_HTML));
-
-    tcp_write(tpcb, hdr, strlen(hdr), TCP_WRITE_FLAG_COPY);
-    tcp_write(tpcb, PAGE_HTML, strlen(PAGE_HTML), TCP_WRITE_FLAG_COPY);
+    size_t cap;
+    char *out = http_scratch(&cap);
+    int n = snprintf(out, cap,
+        "<!doctype html><html><head><title>Pico Wi-Fi Setup</title>%s</head><body>"
+        "<h2>Pico Wi-Fi Setup</h2>"
+        "<form method='POST' action='/save'>"
+        "Wi-Fi network (SSID)<input name='s' maxlength='32' value='%s' required>"
+        "Password (leave blank for an open network)"
+        "<input name='p' type='password' maxlength='64'>"
+        "Device hostname (optional)<input name='n' maxlength='31' value='%s'>"
+        "<button type='submit'>Save &amp; Connect</button>"
+        "</form></body></html>",
+        STYLE, ssid, host);
+    if (n < 0 || (size_t)n >= cap) n = 0;
+    resp.body = out;
+    resp.body_len = (size_t)n;
 }
 
-
-static const char *OK =
-"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nSaved. Connecting…\n";
-
-static err_t on_sent(void *arg, struct tcp_pcb *tpcb, u16_t len) { (void)arg;(void)len; tcp_close(tpcb); return ERR_OK; }
-
-static void url_decode(char *s) {
-    // very small decoder for %XX and + -> space
-    char *r=s, *w=s;
-    while (*r) {
-        if (*r=='%') { int v; if (sscanf(r+1,"%2x",&v)==1){ *w++=(char)v; r+=3; } else { *w++=*r++; } }
-        else if (*r=='+') { *w++=' '; r++; }
-        else { *w++=*r++; }
-    }
-    *w=0;
+static void build_message(HttpResponse &resp, const char *title, const char *msg) {
+    size_t cap;
+    char *out = http_scratch(&cap);
+    int n = snprintf(out, cap,
+        "<!doctype html><html><head><title>%s</title>%s</head><body>"
+        "<h2>%s</h2><p>%s</p></body></html>",
+        title, STYLE, title, msg);
+    if (n < 0 || (size_t)n >= cap) n = 0;
+    resp.body = out;
+    resp.body_len = (size_t)n;
 }
 
-static void parse_and_save(const char *body, size_t len) {
-    // parse s=...&p=...
-    char buf[200]; if (len >= sizeof(buf)) len = sizeof(buf)-1;
-    memcpy(buf, body, len); buf[len]=0;
-    DeviceCreds c{}; c.valid=false;
-    char *tok = strtok(buf, "&");
-    while (tok) {
-        if (!strncmp(tok,"s=",2)) { strncpy(c.ssid, tok+2, sizeof(c.ssid)-1); url_decode(c.ssid); }
-        else if (!strncmp(tok,"p=",2)) { strncpy(c.wifi_pass, tok+2, sizeof(c.wifi_pass)-1); url_decode(c.wifi_pass); }
-        else if (!strncmp(tok,"n=",2)) { strncpy(c.hostname, tok+2, sizeof(c.hostname)-1); url_decode(c.hostname); }
-        tok = strtok(nullptr, "&");
-    }
-    if (c.ssid[0]) { 
-        c.valid=true; 
-        
-        // Mask the password with '*' but keep the same length
-        char masked_pass[65];
-        size_t pass_len = strlen(c.wifi_pass);
-        if (pass_len >= sizeof(masked_pass)) pass_len = sizeof(masked_pass) - 1;
-        memset(masked_pass, '*', pass_len);
-        masked_pass[pass_len] = '\0';
-
-        printf("Saving creds: SSID='%s', PASS='%s', Device Hostname='%s'\n", c.ssid, masked_pass, c.hostname); // <-- debug
-        // printf("Saving creds: SSID='%s', PASS='%s'\n", c.ssid, c.wifi_pass); // <-- debug
-        creds_save(c, true); 
-    }
-
-}
-
-static err_t on_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err) {
-    if (!p) { tcp_close(tpcb); return ERR_OK; }
-    char req[1024]; size_t n = pbuf_copy_partial(p, req, sizeof(req)-1, 0); req[n]=0;
-    // printf("HTTP request:\n%s\n", req); // <-- dump the full request
-
-    if (!strncmp(req, "GET / ", 6)) {
-        // tcp_write(tpcb, PAGE, strlen(PAGE), TCP_WRITE_FLAG_COPY);
-        send_page(tpcb);
-    } else if (!strncmp(req, "POST /save", 10)) {
-        // find body
-        const char *body = strstr(req, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            parse_and_save(body, strlen(body));
+static void handle(const HttpRequest &req, HttpResponse &resp) {
+    if (!strcmp(req.method, "POST") && !strcmp(req.path, "/save")) {
+        DeviceCreds c = net_current_creds();   // keep MQTT settings
+        char ssid[sizeof(c.ssid)] = {0};
+        form_get(req.body, req.body_len, "s", ssid, sizeof(ssid));
+        if (!ssid[0]) {
+            build_message(resp, "Missing SSID", "Please go back and enter a network name.");
+            return;
         }
-        tcp_write(tpcb, OK, strlen(OK), TCP_WRITE_FLAG_COPY);
-    } else {
-        tcp_write(tpcb, PAGE, strlen(PAGE), TCP_WRITE_FLAG_COPY);
+        memcpy(c.ssid, ssid, sizeof(c.ssid));
+        form_get(req.body, req.body_len, "p", c.wifi_pass, sizeof(c.wifi_pass));
+
+        char host[sizeof(c.hostname)] = {0};
+        if (form_get(req.body, req.body_len, "n", host, sizeof(host)) && host[0])
+            memcpy(c.hostname, host, sizeof(c.hostname));
+
+        printf("[PORTAL] Saving Wi-Fi settings: SSID='%s', password %s, hostname='%s'\n",
+               c.ssid, c.wifi_pass[0] ? "set" : "empty", c.hostname);
+        net_request_save_and_reboot(c);
+
+        char ssid_html[sizeof(ssid) * 6];
+        html_escape(c.ssid, ssid_html, sizeof(ssid_html));
+        char msg[400];
+        snprintf(msg, sizeof(msg),
+                 "The device is rebooting and will join <b>%s</b>. "
+                 "Reconnect this phone/computer to your normal Wi-Fi. "
+                 "If it can't connect, the setup network will come back.",
+                 ssid_html);
+        build_message(resp, "Saved", msg);
+        return;
     }
-    tcp_output(tpcb);
-    pbuf_free(p);
-    return ERR_OK;
+
+    if (!strcmp(req.method, "GET") && (!strcmp(req.path, "/") || !strcmp(req.path, "/index.html"))) {
+        build_setup_page(resp);
+        return;
+    }
+
+    // Anything else (including phones' captive-portal probes such as
+    // /generate_204 or /hotspot-detect.html): redirect to the setup page so the
+    // OS shows its "sign in to network" prompt.
+    resp.status = 302;
+    resp.location = "http://192.168.4.1/";
+    resp.content_type = "text/plain";
+    resp.body = "";
+    resp.body_len = 0;
 }
 
-static err_t on_accept(void *arg, struct tcp_pcb *newpcb, err_t err) {
-    tcp_recv(newpcb, on_recv);
-    tcp_sent(newpcb, on_sent);
-    return ERR_OK;
-}
-
-void http_portal_start() {
-    struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_ANY);
-    tcp_bind(pcb, IP_ANY_TYPE, 80);
-    pcb = tcp_listen_with_backlog(pcb, 2);
-    tcp_accept(pcb, on_accept);
+bool http_portal_start() {
+    return http_server_start(handle);
 }
